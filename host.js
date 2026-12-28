@@ -17,11 +17,11 @@
     var N = mode === 'open2' ? 2 : 4;
     var H = {
       code: code, hostToken: hostToken, phase: 'lobby', mode: mode, n: N,
-      players: {}, seats: [], match: null, seq: Date.now()
+      players: {}, seats: [], match: null, seq: Date.now(), vacated: {}, notices: [], nseq: Date.now()
     };
     for (var i = 0; i < N; i++) H.seats.push(null);
     if (saved) {
-      H.phase = saved.phase; H.seats = saved.seats; H.match = saved.match;
+      H.phase = saved.phase; H.seats = saved.seats; H.match = saved.match; H.vacated = saved.vacated || {};
       Object.keys(saved.players).forEach(function (t) {
         H.players[t] = { name: saved.players[t].name, online: false };
       });
@@ -34,7 +34,18 @@
     function isHost(token) { return token === H.hostToken; }
     function seatOf(token) { return H.seats.indexOf(token); }
 
-    H.setOnline = function (token, online) { player(token).online = !!online; };
+    function notice(text) {
+      H.notices.push({ id: ++H.nseq, text: text });
+      if (H.notices.length > 20) H.notices.shift();
+    }
+
+    H.setOnline = function (token, online) {
+      var p = player(token);
+      online = !!online;
+      var changed = p.online !== online;
+      p.online = online;
+      if (changed && seatOf(token) >= 0 && token !== H.hostToken) notice(p.name + (online ? ' reconnected.' : ' lost connection.'));
+    };
 
     // Returns { ok:true } or { ok:false, error }
     H.handle = function (token, msg) {
@@ -47,16 +58,21 @@
           if (typeof msg.name === 'string') p.name = msg.name.replace(/[\u0000-\u001f<>&"']/g, '').trim().slice(0, 16) || 'Player';
           return { ok: true };
         case 'sit': {
-          if (H.phase !== 'lobby') return { ok: false, error: 'Game already started' };
           var s = msg.seat;
           if (!(s === Math.floor(s) && s >= 0 && s < H.n)) return { ok: false, error: 'Bad seat' };
+          if (H.phase === 'game' && seat >= 0) return { ok: false, error: 'You already have a seat' };
           if (H.seats[s] && H.seats[s] !== token) return { ok: false, error: 'Seat is taken' };
           if (seat >= 0) H.seats[seat] = null;
           H.seats[s] = token;
+          if (H.phase === 'game') { delete H.vacated[s]; notice(p.name + ' took Seat ' + s + '.'); }
           return { ok: true };
         }
         case 'leave':
-          if (H.phase === 'lobby' && seat >= 0) H.seats[seat] = null;
+          // The host leaving closes the table (others see 'host offline'), so only guests vacate a seat.
+          if (seat < 0 || isHost(token)) return { ok: true };
+          H.seats[seat] = null;
+          if (H.phase === 'game') H.vacated[seat] = p.name;
+          notice(p.name + (H.phase === 'game' ? ' left the game.' : ' left the lobby.'));
           return { ok: true };
         case 'start':
           if (!isHost(token)) return { ok: false, error: 'Only the host can start' };
@@ -102,6 +118,7 @@
       var seat = seatOf(token);
       var v = {
         seq: ++H.seq, kind: H.phase, code: H.code, mode: H.mode, n: H.n,
+        vacated: H.vacated, notices: H.notices.slice(-8),
         you: { seat: seat, name: p.name, host: isHost(token) },
         seats: H.seats.map(function (t) { return t ? { name: H.players[t].name, online: !!H.players[t].online } : null; })
       };
@@ -111,12 +128,15 @@
         var revealed = r.floorRevealed;
         v.round = {
           dealer: r.dealer, bidder: r.bidder, bid: r.bid, current: r.current, turnCount: r.turnCount, phase: r.phase,
-          floorRevealed: revealed, phase2: r.mode === 'open2' && r.turnCount >= 24,
-          reserveCounts: r.reserve ? r.reserve.map(function (h) { return h.length; }) : [0, 0],
+          floorRevealed: revealed,
+          stacks: r.mode === 'open2' ? r.piles.map(function (ps) { return ps.map(function (p) { return { top: p[0] || null, count: p.length }; }); }) : null,
           floor: revealed ? r.floor : { loose: [], houses: [] },
           hiddenFloorCount: revealed ? 0 : r.floor.loose.length,
           hand: seat >= 0 ? r.hands[seat] : [],
-          handCounts: r.hands.map(function (h) { return h.length; }),
+          handCounts: r.hands.map(function (h, i) {
+            return h.length + (r.mode === 'open2' ? (r.piles[i] || []).reduce(function (a, p) { return a + p.length; }, 0) : 0);
+          }),
+          handOnlyCounts: r.hands.map(function (h) { return h.length; }),
           piles: [0, 1].map(function (t) { return { count: r.captured[t].length, points: S.sumPoints(r.captured[t]) }; }),
           seeps: r.seeps, seepCount: r.seepCount, redeals: r.redeals,
           log: r.log.slice(-60), result: r.result,
@@ -129,7 +149,7 @@
     H.serialize = function () {
       var pl = {};
       Object.keys(H.players).forEach(function (t) { pl[t] = { name: H.players[t].name }; });
-      return clone({ mode: H.mode, phase: H.phase, seats: H.seats, match: H.match, players: pl });
+      return clone({ mode: H.mode, vacated: H.vacated, phase: H.phase, seats: H.seats, match: H.match, players: pl });
     };
 
     return H;
