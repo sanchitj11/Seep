@@ -107,7 +107,7 @@
     hands[bidder] = bidderHand;
     if (mode === 'open2') hands[1 - bidder] = deck.splice(0, 4); // Open Seep: each player starts with 4 cards
     return {
-      mode: mode, n: n, reserve: null,
+      mode: mode, n: n, piles: [[], []],
       dealer: dealer, bidder: bidder, hands: hands,
       floor: { loose: floor, houses: [] },
       deck: deck, floorRevealed: false, bid: null,
@@ -154,12 +154,12 @@
   // Deal remaining 44 cards in batches of 4, counter-clockwise from the bidder.
   function dealRest(r) {
     if (r.mode === 'open2') {
-      var opp = (r.bidder + 1) % 2;
-      r.hands[r.bidder] = r.hands[r.bidder].concat(r.deck.splice(0, 8));
-      r.hands[opp] = r.hands[opp].concat(r.deck.splice(0, 8));
-      r.reserve = [[], []];
-      r.reserve[r.bidder] = r.deck.splice(0, 12);
-      r.reserve[opp] = r.deck.splice(0, 12);
+      // 5 piles of 4 in front of each player; the top card of every pile is face-up for both players to see.
+      for (var s2 = 0; s2 < 2; s2++) {
+        r.piles[s2] = [];
+        for (var k2 = 0; k2 < 5; k2++) r.piles[s2].push(r.deck.splice(0, 4));
+      }
+      r.log.push('Each player now has 5 piles of 4 cards; the top card of each pile is face-up.');
       return;
     }
     for (var pass = 0; pass < 3; pass++) {
@@ -173,8 +173,22 @@
 
   /* ---------- move validation ---------- */
 
+  // Cards a player may play right now: the hand plus the face-up top card of each pile (Open Seep).
+  function playable(r, seat) {
+    var out = r.hands[seat].slice();
+    if (r.piles && r.piles[seat]) r.piles[seat].forEach(function (p) { if (p.length) out.push(p[0]); });
+    return out;
+  }
+  // Remove a played card from the hand or from the top of its pile (the next card in that pile is then face-up).
+  function takeCard(r, seat, card) {
+    var i = r.hands[seat].indexOf(card);
+    if (i >= 0) { r.hands[seat].splice(i, 1); return; }
+    var ps = r.piles[seat];
+    for (var k = 0; k < ps.length; k++) if (ps[k][0] === card) { ps[k].shift(); return; }
+  }
+
   function lookup(r, m) {
-    var hand = r.hands[m.seat];
+    var hand = playable(r, m.seat);
     var card = hand.filter(function (c) { return c.id === m.cardId; })[0];
     if (!card) return fail('Card is not in your hand');
     var loose = [], seen = {};
@@ -196,6 +210,19 @@
 
   function holds(rest, value) { return rest.some(function (c) { return c.rank === value; }); }
 
+  // A new house is the played card plus loose cards forming one set that totals H (9-13), or several sets that
+  // each total the same H (that makes it a cemented house straight away). The builder must hold another card of value H.
+  function buildInfo(card, loose, rest) {
+    var all = [card.rank].concat(loose.map(cardValue));
+    var total = sumValues(loose) + card.rank, cands = [];
+    for (var H = 13; H >= 9; H--) if (total % H === 0 && canPartition(all, H)) cands.push(H);
+    if (!cands.length) {
+      return { ok: false, error: 'Cards must total one house value (9 to 13), or be sets that each total the same house value (total ' + total + ')' };
+    }
+    var held = cands.filter(function (h) { return holds(rest, h); });
+    if (!held.length) return { ok: false, error: 'You must hold another ' + RANK_LABEL[cands[0]] + ' to build a house of ' + cands[0] };
+    return { ok: true, value: held[0], cemented: total / held[0] >= 2 };
+  }
   function validateMove(r, m) {
     if (r.phase !== 'play') return fail('Round is not in play');
     if (m.seat !== r.current) return fail('Not your turn');
@@ -228,10 +255,9 @@
         if (houses.length) return fail('Do not select a house when building');
         if (!loose.length) return fail('A house needs at least one loose floor card');
         if (open2 && r.floor.houses.length >= 2) return fail('No more than 2 houses may be on the floor');
-        var t = v + s;
-        if (t < 9 || t > 13) return fail('House total must be 9 to 13 (this is ' + t + ')');
-        if (!holds(rest, t)) return fail('You must hold another ' + RANK_LABEL[t] + ' to build a house of ' + t);
-        return Object.assign({ ok: true, value: t }, info);
+        var b = buildInfo(card, loose, rest);
+        if (!b.ok) return fail(b.error);
+        return Object.assign({ ok: true, value: b.value, cemented: b.cemented }, info);
       }
       case 'cement': {
         if (houses.length !== 1) return fail('Select exactly one house to cement');
@@ -268,7 +294,7 @@
     switch (m.kind) {
       case 'throw': return 'Throw ' + base;
       case 'capture': return 'Capture with ' + base + ': ' + parts.join(', ');
-      case 'build': return 'Build house with ' + base + ' + ' + parts.join(', ');
+      case 'build': { var bi = buildInfo(L.card, L.loose, L.rest); return (bi.ok && bi.cemented ? 'Build locked house ' + bi.value : 'Build house') + ' with ' + base + ' + ' + parts.join(', '); }
       case 'cement': return 'Cement House ' + L.houses[0].value + ' with ' + base + (L.loose.length ? ' + ' + L.loose.map(cardLabel).join(', ') : '');
       case 'upgrade': return 'Upgrade House ' + L.houses[0].value + ' with ' + base + (L.loose.length ? ' + ' + L.loose.map(cardLabel).join(', ') : '');
     }
@@ -283,7 +309,7 @@
     var text = describeMove(r, m);
     var seepPts = 0;
 
-    removeFrom(r.hands[seat], [card]);
+    takeCard(r, seat, card);
     switch (m.kind) {
       case 'throw':
         r.floor.loose.push(card);
@@ -304,7 +330,7 @@
       }
       case 'build':
         removeFrom(r.floor.loose, loose);
-        r.floor.houses.push({ id: 'house' + (++r.houseSeq), cards: [card].concat(loose), value: v.value, cemented: false, owner: seat });
+        r.floor.houses.push({ id: 'house' + (++r.houseSeq), cards: [card].concat(loose), value: v.value, cemented: !!v.cemented, owner: seat });
         break;
       case 'cement': {
         removeFrom(r.floor.loose, loose);
@@ -327,10 +353,6 @@
 
     r.turnCount++;
     if (r.turnCount === 1) dealRest(r);
-    if (r.mode === 'open2' && r.turnCount === 24) {
-      r.hands = r.reserve; r.reserve = [[], []];
-      r.log.push('Phase 2: both players pick up their 12-card reserve hands.');
-    }
     if (r.turnCount >= TOTAL_TURNS) finishRound(r);
     else r.current = (r.current + 1) % r.n;
     return { ok: true, seepPts: seepPts };
@@ -396,7 +418,7 @@
   /* ---------- move enumeration (hints and bots) ---------- */
 
   function enumerateMoves(r, seat, cardId) {
-    var hand = r.hands[seat];
+    var hand = playable(r, seat);
     var card = hand.filter(function (c) { return c.id === cardId; })[0];
     if (!card) return [];
     var rest = hand.filter(function (c) { return c !== card; });
@@ -446,10 +468,12 @@
     // also: capture matching houses only, or loose only (variants)
     if (hs.length && combos.length) { combos.forEach(function (ix) { push(mk('capture', ix, [])); }); }
 
-    // builds
-    subs.forEach(function (ix) {
+    // builds (one set, or several equal sets that make a locked house)
+    subsetsUpTo(vals, 38, 6000).forEach(function (ix) {
       var t = v + sumIdx(ix);
-      if (t >= 9 && t <= 13 && holds(rest, t)) push(mk('build', ix, []));
+      for (var H = 13; H >= 9; H--) {
+        if (t % H === 0 && holds(rest, H)) { push(mk('build', ix, [])); break; }
+      }
     });
     // cement / upgrade
     r.floor.houses.forEach(function (h) {
@@ -469,7 +493,7 @@
   function legalMoves(r, seat) {
     if (r.phase !== 'play' || r.current !== seat) return [];
     var out = [];
-    r.hands[seat].forEach(function (c) {
+    playable(r, seat).forEach(function (c) {
       if (r.turnCount === 0 && c.rank !== r.bid) return;
       out = out.concat(enumerateMoves(r, seat, c.id));
     });
