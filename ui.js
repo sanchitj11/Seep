@@ -6,7 +6,19 @@
   var KIND_NAME = { capture: 'Capture', build: 'Build', cement: 'Cement', upgrade: 'Upgrade', throw: 'Throw' };
 
   var ui = { sess: null, host: null, es: null, view: null, lastSeq: 0, conn: 'offline', hostOnline: true,
-    sel: null, floorSel: [], hints: [], msg: '', ips: [], screenMsg: '' };
+    sel: null, floorSel: [], hints: [], msg: '', ips: [], screenMsg: '', noticeSeen: 0, noticeInit: false };
+
+  var toastBox = document.createElement('div');
+  toastBox.id = 'toasts';
+  document.body.appendChild(toastBox);
+  function showToast(text) {
+    var d = document.createElement('div');
+    d.className = 'toast';
+    d.textContent = text;
+    toastBox.appendChild(d);
+    try { navigator.vibrate && navigator.vibrate(80); } catch (e) { /* ignore */ }
+    setTimeout(function () { d.classList.add('out'); setTimeout(function () { if (d.parentNode) d.parentNode.removeChild(d); }, 400); }, 6000);
+  }
 
   function esc(s) { return String(s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
   function rndToken() {
@@ -89,6 +101,14 @@
     if (v.seq <= ui.lastSeq) return;
     ui.lastSeq = v.seq;
     var prev = ui.view;
+    if (v.notices) {
+      var maxId = ui.noticeSeen;
+      v.notices.forEach(function (n) {
+        if (n.id > ui.noticeSeen && ui.noticeInit) showToast(n.text);
+        if (n.id > maxId) maxId = n.id;
+      });
+      ui.noticeSeen = maxId; ui.noticeInit = true;
+    }
     var wasMine = prev && prev.round && prev.round.phase === 'play' && prev.round.current === prev.you.seat;
     ui.view = v;
     if (v.round) {
@@ -96,7 +116,7 @@
       var bidNow = v.round.phase === 'bid' && v.round.bidder === v.you.seat;
       if ((mine && !wasMine) || bidNow) { try { navigator.vibrate && navigator.vibrate(150); } catch (e) { /* ignore */ } }
       var ids = {};
-      v.round.hand.forEach(function (c) { ids[c.id] = true; });
+      myPlayable(v).forEach(function (c) { ids[c.id] = true; });
       if (ui.sel && !ids[ui.sel]) ui.sel = null;
       var fl = {};
       v.round.floor.loose.forEach(function (c) { fl[c.id] = true; });
@@ -158,6 +178,8 @@
   }
 
   function leave() {
+    if (ui.sess && !ui.sess.host) { try { post('h', { type: 'leave' }); } catch (e) { /* ignore */ } }
+    ui.noticeSeen = 0; ui.noticeInit = false;
     if (ui.es) ui.es.close();
     try { localStorage.removeItem('seep-session'); } catch (e) { /* ignore */ }
     ui.es = null; ui.sess = null; ui.host = null; ui.view = null; ui.lastSeq = 0; ui.sel = null; ui.floorSel = [];
@@ -186,7 +208,7 @@
   function backHtml() { return '<div class="card back"></div>'; }
 
   function tn(v, t) { return v.mode === 'open2' ? sname(v, t) : 'Team ' + TEAM[t]; }
-  function sname(v, s) { return v.seats[s] ? esc(v.seats[s].name) : 'Seat ' + s; }
+  function sname(v, s) { return v.seats[s] ? esc(v.seats[s].name) : (v.vacated && v.vacated[s] ? esc(v.vacated[s]) + ' (left)' : 'Seat ' + s); }
   function logText(v, line) {
     return esc(line).replace(/Seat (\d)/g, function (_, d) { return '<b>' + sname(v, Number(d)) + '</b>'; });
   }
@@ -197,9 +219,29 @@
       (o ? '<span class="on ' + (o.online ? 'ok' : '') + '"></span>' : '') + '</div>';
   }
 
+  // Every card the player may play now: hand cards plus the face-up top card of each of their piles.
+  function myPlayable(v) {
+    var r = v.round, out = r.hand.slice();
+    if (r.stacks && v.you.seat >= 0 && r.stacks[v.you.seat]) r.stacks[v.you.seat].forEach(function (s) { if (s.top) out.push(s.top); });
+    return out;
+  }
+
+  function stacksHtml(v, seat, mine, myTurn) {
+    var st = v.round.stacks && v.round.stacks[seat];
+    if (!st) return '';
+    var h = '<div class="stacks' + (mine ? '' : ' opp') + '">' + st.map(function (s) {
+      if (!s.top) return '<div class="stack empty"></div>';
+      var can = mine && myTurn;
+      return '<div class="stack">' + (s.count > 1 ? '<span class="under u' + Math.min(s.count - 1, 3) + '"></span>' : '') +
+        cardHtml(s.top, (can ? 'clickable ' : '') + (ui.sel === s.top.id ? 'sel' : ''), can ? 'data-card="' + s.top.id + '"' : '') +
+        '<span class="scnt">' + s.count + '</span></div>';
+    }).join('') + '</div>';
+    return h;
+  }
+
   function pseudo(v) {
     var r = v.round, hands = [[], [], [], []];
-    if (v.you.seat >= 0) hands[v.you.seat] = r.hand;
+    if (v.you.seat >= 0) hands[v.you.seat] = myPlayable(v);
     return { phase: r.phase, current: r.current, turnCount: r.turnCount, bid: r.bid, floor: r.floor, hands: hands };
   }
 
@@ -273,6 +315,7 @@
   function gameHtml(v) {
     var r = v.round, me = v.you.seat, base = me >= 0 ? me : 0;
     var h = topbar(v);
+    h += alertsHtml(v);
     var sc = v.match.scores.slice(), lead;
     if (r.phase !== 'over') sc = [r.piles[0].points + r.seeps[0], r.piles[1].points + r.seeps[1]];
     lead = sc[0] - sc[1];
@@ -285,17 +328,31 @@
       '<span class="leadtxt">' + (lead === 0 ? 'Tied' : tn(v, lead > 0 ? 0 : 1) + ' +' + Math.abs(lead)) + ' &middot; ' + 'one deal, highest total wins' + '</span></div>' +
       '<div class="team B"><span>' + tn(v, 1) + tag(1) + '</span><b>' + sc[1] + '</b><small>' + v.match.wins[1] + ' won</small></div></div>';
     h += '<div class="meta">Round <b>' + v.match.roundNo + '</b> &middot; Turn <b>' + Math.min(r.turnCount + 1, 48) + '</b>/48' +
-      (open2 ? ' &middot; Phase <b>' + (r.phase2 ? 2 : 1) + '</b>/2' : '') + (r.bid ? ' &middot; Bid <b>' + S.RANK_LABEL[r.bid] + '</b>' : '') + '</div>';
+      (r.bid ? ' &middot; Bid <b>' + S.RANK_LABEL[r.bid] + '</b>' : '') + '</div>';
     if (v.match.winner !== null) h += summaryHtml(v);
 
-    h += '<div class="opps' + (open2 ? ' two' : '') + '">' + (open2 ? [(base + 1) % 2] : [(base + 3) % 4, (base + 2) % 4, (base + 1) % 4]).map(function (s) { return seatHtml(v, s, base); }).join('') + '</div>';
+    h += '<div class="opps' + (open2 ? ' two open' : '') + '">' + (open2 ? [(base + 1) % 2] : [(base + 3) % 4, (base + 2) % 4, (base + 1) % 4]).map(function (s) { return seatHtml(v, s, base); }).join('') + '</div>';
 
+    if (open2 && r.stacks) h += '<div class="oppstacks"><div class="stklbl">' + sname(v, (base + 1) % 2) + ' piles (face-up cards)</div>' + stacksHtml(v, (base + 1) % 2, false, false) + '</div>';
     var myTurn = r.phase === 'play' && r.current === me;
     h += tableHtml(v, myTurn);
     h += handHtml(v, myTurn);
     h += '<div class="piles"><div class="pile A"><div class="t">' + tn(v, 0) + ' pile</div><b>' + r.piles[0].count + '</b> cards &middot; <b>' + r.piles[0].points + '</b> pts &middot; seep <b>' + r.seeps[0] + '</b></div>' +
       '<div class="pile B"><div class="t">' + tn(v, 1) + ' pile</div><b>' + r.piles[1].count + '</b> cards &middot; <b>' + r.piles[1].points + '</b> pts &middot; seep <b>' + r.seeps[1] + '</b></div></div>';
-    h += '<details class="logbox"><summary>Game log</summary><div class="log">' + r.log.slice().reverse().map(function (l) { return '<div>' + logText(v, l) + '</div>'; }).join('') + '</div></details>';
+    return h;
+  }
+
+  function alertsHtml(v) {
+    var h = '';
+    for (var s = 0; s < v.n; s++) {
+      var o = v.seats[s];
+      if (!o) {
+        h += '<div class="alert"><b>' + (v.vacated && v.vacated[s] ? esc(v.vacated[s]) + ' left the game.' : 'Seat ' + s + ' is empty.') + '</b> The game is paused until someone takes the seat.' +
+          (v.you.seat < 0 ? ' <button class="btn sm" data-sit="' + s + '">Take Seat ' + s + '</button>' : '') + '</div>';
+      } else if (!o.online) {
+        h += '<div class="alert"><b>' + esc(o.name) + ' lost connection.</b> Waiting for them to reconnect.</div>';
+      }
+    }
     return h;
   }
 
@@ -305,7 +362,7 @@
     return '<div class="pl' + (r.phase === 'play' && r.current === s ? ' active' : '') + '">' +
       '<div class="tags">' + (s === r.dealer ? '<span class="tg d">D</span>' : '') + (s === r.bidder ? '<span class="tg b">BID</span>' : '') + '</div>' +
       avatar(v, s) + '<div class="nm">' + sname(v, s) + '</div><div class="rl">' + rel + '</div>' +
-      '<div class="cnt"><span class="mini-back"></span>' + r.handCounts[s] + (v.mode === 'open2' && r.reserveCounts[s] ? ' <span class="res">+' + r.reserveCounts[s] + ' reserve</span>' : '') + '</div></div>';
+      '<div class="cnt"><span class="mini-back"></span>' + r.handCounts[s]  + '</div></div>';
   }
 
   function statusHtml(v, myTurn) {
@@ -318,7 +375,7 @@
   function tableHtml(v, myTurn) {
     var r = v.round;
     var hint = {};
-    var sc = myTurn ? r.hand.filter(function (c) { return c.id === ui.sel; })[0] : null;
+    var sc = myTurn ? myPlayable(v).filter(function (c) { return c.id === ui.sel; })[0] : null;
     function mark(id, cls) { if ((hint[id] || '').indexOf(cls) < 0) hint[id] = (hint[id] || '') + ' ' + cls; }
     if (sc) {
       S.enumerateMoves(pseudo(v), v.you.seat, sc.id).forEach(function (m) {
@@ -367,10 +424,10 @@
       var forced = myTurn && r.turnCount === 0 && c.rank !== r.bid;
       var can = myTurn && !forced;
       return cardHtml(c, 'fan ' + (can ? 'clickable ' : (myTurn ? 'disabled ' : '')) + (ui.sel === c.id ? 'sel' : ''), (can ? 'data-card="' + c.id + '" ' : '') + fanStyle(i, hand.length));
-    }).join('') + '</div>';
+    }).join('') + '</div>' + (r.stacks ? '<div class="stklbl">Your piles</div>' + stacksHtml(v, me, true, myTurn) : '');
     if (!myTurn) return h + '</div>';
     if (r.turnCount === 0) h += '<p class="tip">First play: you must play a card matching your bid (' + S.RANK_LABEL[r.bid] + ').</p>';
-    var sel = hand.filter(function (c) { return c.id === ui.sel; })[0];
+    var sel = myPlayable(v).filter(function (c) { return c.id === ui.sel; })[0];
     if (!sel) return h + '<p class="tip">Tap a card to play it. Matching captures and builds light up on the table.</p><div class="msg">' + esc(ui.msg) + '</div></div>';
     h += '</div>';
     var ps = pseudo(v);
