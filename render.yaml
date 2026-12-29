@@ -1,9 +1,0 @@
-services:
-  - type: web
-    name: seep
-    runtime: node
-    plan: free
-    buildCommand: npm install
-    startCommand: node server.js
-    healthCheckPath: /api/info
-    numInstances: 1
