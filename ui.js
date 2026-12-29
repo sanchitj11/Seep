@@ -343,7 +343,7 @@
 
   /* ---------- display settings (per device) ---------- */
 
-  ui.prefs = Object.assign({ ts: 100, cs: 100, sound: true, vibrate: false }, load('seep-prefs') || {});
+  ui.prefs = Object.assign({ ts: 100, cs: 100, zoom: 100, sound: true, vibrate: false }, load('seep-prefs') || {});
 
   // Vibration is a per-person setting (phones that cannot vibrate, such as iPhones, ignore it).
   function canVibrate() { return typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function'; }
@@ -469,8 +469,9 @@
 
   function applyPrefs() {
     var d = document.documentElement;
-    d.style.setProperty('--ts', ui.prefs.ts / 100);
-    d.style.setProperty('--cs', ui.prefs.cs / 100);
+    var z = (ui.prefs.zoom || 100) / 100; // zoom scales the text and the cards together
+    d.style.setProperty('--ts', (ui.prefs.ts / 100) * z);
+    d.style.setProperty('--cs', (ui.prefs.cs / 100) * z);
   }
   applyPrefs();
 
@@ -478,6 +479,7 @@
     return '<h3>Settings</h3><p>These only change your own device.</p>' +
       '<label class="switch"><input type="checkbox" data-sound' + (ui.prefs.sound ? ' checked' : '') + '><span class="knob"></span><span>Sound notifications</span></label>' +
       '<label class="switch' + (canVibrate() ? '' : ' off') + '"><input type="checkbox" data-vibrate' + (ui.prefs.vibrate && canVibrate() ? ' checked' : '') + (canVibrate() ? '' : ' disabled') + '><span class="knob"></span><span>Vibration' + (canVibrate() ? '' : ' <small>(not supported on this device)</small>') + '</span></label>' +
+      '<div class="field"><label>Zoom (text and cards together) <b data-prefval="zoom">' + ui.prefs.zoom + '%</b></label><input type="range" min="50" max="170" step="5" value="' + ui.prefs.zoom + '" data-pref="zoom"></div>' +
       '<div class="field"><label>Text size <b data-prefval="ts">' + ui.prefs.ts + '%</b></label><input type="range" min="80" max="160" step="5" value="' + ui.prefs.ts + '" data-pref="ts"></div>' +
       '<div class="field"><label>Card size <b data-prefval="cs">' + ui.prefs.cs + '%</b></label><input type="range" min="70" max="160" step="5" value="' + ui.prefs.cs + '" data-pref="cs"></div>' +
       '<div class="prefprev">' + cardHtml({ id: 'QH', suit: 'H', rank: 12 }, '') + cardHtml({ id: 'KS', suit: 'S', rank: 13 }, '') + '<span class="sample">Sample text</span></div>';
@@ -508,6 +510,8 @@
     return '<div class="topbar"><span class="brand">SWEEP</span><span class="pill hide-sm">' + (v.mode === 'open2' ? 'Open 2P' : '4P') + '</span><span class="pill">Table <b>' + esc(v.code) + '</b></span>' +
       '<span class="pill"><span class="dot ' + (conn === 'online' ? 'ok' : 'bad') + '"></span>' + esc(conn) + '</span><span class="spacer"></span>' +
       '<button class="btn ghost sm ico" data-chat title="Chat">\uD83D\uDCAC' + (unreadChat(v) ? '<span class="badge">' + unreadChat(v) + '</span>' : '') + '</button>' +
+      '<button class="btn ghost sm ico" data-zoom="-1" title="Zoom out: see more at once" aria-label="Zoom out">\u2212</button>' +
+      '<button class="btn ghost sm ico" data-zoom="1" title="Zoom in: bigger text and cards" aria-label="Zoom in">+</button>' +
       '<button class="btn ghost sm ico" data-settings title="Settings: sound, text size, card size">\u2699</button>' +
       (v.kind === 'game' && v.you.seat >= 0 ? '<button class="btn ghost sm" data-reset title="Ask everyone to reset the game">Reset</button>' : '') +
       '<button class="btn ghost sm" data-leave>Leave</button></div>';
@@ -920,7 +924,7 @@
 
   app.addEventListener('click', function (e) {
     if (ui.suppressClick && Date.now() - ui.suppressClick < 400) { ui.suppressClick = 0; return; }
-    var t = e.target.closest('[data-chat],[data-vote],[data-votecancel],[data-settings],[data-closeset],[data-reset],[data-viewhouse],[data-closeview],[data-bid],[data-card],[data-floor],[data-act],[data-hint],[data-clear],[data-next],[data-newmatch],[data-sit],[data-start],[data-leave],[data-create],[data-join]');
+    var t = e.target.closest('[data-zoom],[data-chat],[data-vote],[data-votecancel],[data-settings],[data-closeset],[data-reset],[data-viewhouse],[data-closeview],[data-bid],[data-card],[data-floor],[data-act],[data-hint],[data-clear],[data-next],[data-newmatch],[data-sit],[data-start],[data-leave],[data-create],[data-join]');
     if (!t || t.disabled) return;
     var v = ui.view;
     ui.msg = '';
@@ -939,6 +943,12 @@
     if (t.hasAttribute('data-closeset')) {
       if (e.target.closest('.box') && !e.target.closest('button')) return;
       ui.showSettings = false; render(); return;
+    }
+    if (t.hasAttribute('data-zoom')) {
+      var nz = Math.max(50, Math.min(170, (ui.prefs.zoom || 100) + 10 * Number(t.getAttribute('data-zoom'))));
+      ui.prefs.zoom = nz; save('seep-prefs', ui.prefs); applyPrefs();
+      showToast('Zoom ' + nz + '%');
+      return;
     }
     if (t.hasAttribute('data-chat')) { if (ui.chatOpen) closeChat(); else openChat(); return; }
     if (t.hasAttribute('data-reset')) {
