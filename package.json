@@ -1,0 +1,13 @@
+{
+  "name": "seep",
+  "version": "1.0.0",
+  "description": "Seep (Sweep) card game: 4-player partnership and 2-player Open Seep, played from each player's phone.",
+  "private": true,
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=16"
+  }
+}

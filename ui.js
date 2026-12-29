@@ -1,0 +1,601 @@
+(function () {
+  'use strict';
+  var S = window.Seep, HostLib = window.SeepHost;
+  var app = document.getElementById('app');
+  var TEAM = ['A', 'B'];
+  var KIND_NAME = { capture: 'Capture', build: 'Build', cement: 'Cement', upgrade: 'Upgrade', throw: 'Throw' };
+
+  var ui = { sess: null, host: null, es: null, view: null, lastSeq: 0, conn: 'offline', hostOnline: true,
+    sel: null, floorSel: [], hints: [], msg: '', ips: [], screenMsg: '', noticeSeen: 0, noticeInit: false };
+
+  var toastBox = document.createElement('div');
+  toastBox.id = 'toasts';
+  document.body.appendChild(toastBox);
+  function showToast(text) {
+    var d = document.createElement('div');
+    d.className = 'toast';
+    d.textContent = text;
+    toastBox.appendChild(d);
+    try { navigator.vibrate && navigator.vibrate(80); } catch (e) { /* ignore */ }
+    setTimeout(function () { d.classList.add('out'); setTimeout(function () { if (d.parentNode) d.parentNode.removeChild(d); }, 400); }, 6000);
+  }
+
+  function esc(s) { return String(s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+  function rndToken() {
+    var a = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789', t = '';
+    for (var i = 0; i < 20; i++) t += a.charAt(Math.floor(Math.random() * a.length));
+    return t;
+  }
+  function rndCode() {
+    var a = 'ABCDEFGHJKLMNPQRSTUVWXYZ', t = '';
+    for (var i = 0; i < 4; i++) t += a.charAt(Math.floor(Math.random() * a.length));
+    return t;
+  }
+  function load(k) { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } }
+  function save(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* ignore */ } }
+
+  /* ---------- networking ---------- */
+
+  function url(path, params) {
+    return path + '?' + Object.keys(params).map(function (k) { return k + '=' + encodeURIComponent(params[k]); }).join('&');
+  }
+  function post(to, msg) {
+    return fetch(url('/api/send', { room: ui.sess.room, token: ui.sess.token, to: to }), { method: 'POST', body: JSON.stringify(msg) })
+      .catch(function () { ui.conn = 'reconnecting'; render(); });
+  }
+
+  function connect() {
+    if (ui.es) ui.es.close();
+    var s = ui.sess;
+    var es = new EventSource(url('/api/events', { room: s.room, token: s.token }));
+    ui.es = es;
+    es.onopen = function () {
+      ui.conn = 'online';
+      if (s.host) { ui.host.setOnline(s.token, true); ui.host.handle(s.token, { type: 'hello', name: s.name }); broadcast(); }
+      else post('h', { type: 'hello', name: s.name });
+      render();
+    };
+    es.onerror = function () { ui.conn = 'reconnecting'; render(); };
+    es.onmessage = function (e) {
+      var m;
+      try { m = JSON.parse(e.data); } catch (x) { return; }
+      onServer(m);
+    };
+  }
+
+  function onServer(m) {
+    if (ui.sess.host) {
+      if (m.type === 'presence') { ui.host.setOnline(m.token, m.online); broadcast(); }
+      else if (m.type === 'from') {
+        var res = ui.host.handle(m.token, m.msg);
+        if (!res.ok) post(m.token, { type: 'error', text: res.error });
+        broadcast();
+      }
+    } else {
+      if (m.type === 'view') setView(m.view);
+      else if (m.type === 'error') { ui.msg = m.text; render(); }
+      else if (m.type === 'host-status') { ui.hostOnline = m.online; render(); }
+    }
+  }
+
+  function broadcast() {
+    var h = ui.host, me = ui.sess.token;
+    h.tokens().forEach(function (t) {
+      if (t === me) setView(h.viewFor(t));
+      else post(t, { type: 'view', view: h.viewFor(t) });
+    });
+    save('seep-host-' + ui.sess.room, h.serialize());
+  }
+
+  function dispatch(msg) {
+    ui.msg = '';
+    if (ui.sess.host) {
+      var res = ui.host.handle(ui.sess.token, msg);
+      if (!res.ok) ui.msg = res.error;
+      broadcast();
+      render();
+    } else post('h', msg);
+  }
+
+  function setView(v) {
+    if (v.seq <= ui.lastSeq) return;
+    ui.lastSeq = v.seq;
+    var prev = ui.view;
+    if (v.notices) {
+      var maxId = ui.noticeSeen;
+      v.notices.forEach(function (n) {
+        if (n.id > ui.noticeSeen && ui.noticeInit) showToast(n.text);
+        if (n.id > maxId) maxId = n.id;
+      });
+      ui.noticeSeen = maxId; ui.noticeInit = true;
+    }
+    var wasMine = prev && prev.round && prev.round.phase === 'play' && prev.round.current === prev.you.seat;
+    ui.view = v;
+    if (v.round) {
+      var mine = v.round.phase === 'play' && v.round.current === v.you.seat;
+      var bidNow = v.round.phase === 'bid' && v.round.bidder === v.you.seat;
+      if ((mine && !wasMine) || bidNow) { try { navigator.vibrate && navigator.vibrate(150); } catch (e) { /* ignore */ } }
+      var ids = {};
+      myPlayable(v).forEach(function (c) { ids[c.id] = true; });
+      if (ui.sel && !ids[ui.sel]) ui.sel = null;
+      var fl = {};
+      v.round.floor.loose.forEach(function (c) { fl[c.id] = true; });
+      v.round.floor.houses.forEach(function (h) { fl[h.id] = true; });
+      ui.floorSel = ui.floorSel.filter(function (id) { return fl[id]; });
+      if (!mine) { ui.sel = null; ui.floorSel = []; }
+    }
+    render();
+  }
+
+  /* ---------- session ---------- */
+
+  function startHostSession(name, mode) {
+    var token = rndToken(), tries = 0;
+    function attempt() {
+      var code = rndCode();
+      return fetch(url('/api/room', { code: code, token: token })).then(function (r) { return r.text(); }).then(function (t) {
+        if (t === 'conflict' && tries++ < 10) return attempt();
+        if (t !== 'ok') throw new Error('Could not create room');
+        return code;
+      });
+    }
+    attempt().then(function (code) {
+      ui.sess = { token: token, name: name, room: code, host: true };
+      save('seep-session', ui.sess);
+      ui.host = HostLib.createHost(code, token, null, mode);
+      ui.lastSeq = 0; ui.view = null;
+      connect();
+      loadIps();
+    }).catch(function (e) { ui.screenMsg = e.message; render(); });
+  }
+
+  function joinSession(name, code) {
+    code = (code || '').toUpperCase().trim();
+    fetch(url('/api/check', { room: code })).then(function (r) {
+      if (!r.ok) throw new Error('No game found with code ' + code + '. Check the code and that the host is running.');
+      var old = load('seep-session');
+      var token = old && old.room === code && !old.host ? old.token : rndToken();
+      ui.sess = { token: token, name: name, room: code, host: false };
+      save('seep-session', ui.sess);
+      ui.lastSeq = 0; ui.view = null;
+      connect();
+    }).catch(function (e) { ui.screenMsg = e.message; render(); });
+  }
+
+  function resume() {
+    var s = load('seep-session');
+    if (!s) return false;
+    ui.sess = s;
+    if (s.host) {
+      var saved = load('seep-host-' + s.room);
+      ui.host = HostLib.createHost(s.room, s.token, saved);
+      fetch(url('/api/room', { code: s.room, token: s.token })).then(function (r) { return r.text(); }).then(function (t) {
+        if (t !== 'ok') throw new Error('room');
+        connect(); loadIps();
+      }).catch(function () { leave(); });
+    } else connect();
+    return true;
+  }
+
+  function leave() {
+    if (ui.sess && !ui.sess.host) { try { post('h', { type: 'leave' }); } catch (e) { /* ignore */ } }
+    ui.noticeSeen = 0; ui.noticeInit = false;
+    if (ui.es) ui.es.close();
+    try { localStorage.removeItem('seep-session'); } catch (e) { /* ignore */ }
+    ui.es = null; ui.sess = null; ui.host = null; ui.view = null; ui.lastSeq = 0; ui.sel = null; ui.floorSel = [];
+    render();
+  }
+
+  function loadIps() {
+    fetch('/api/info').then(function (r) { return r.json(); }).then(function (a) { ui.ips = a; render(); }).catch(function () { /* ignore */ });
+  }
+
+  /* ---------- rendering helpers ---------- */
+
+  function cardHtml(c, cls, attrs) {
+    var red = c.suit === 'H' || c.suit === 'D';
+    var lbl = S.RANK_LABEL[c.rank], sym = S.SUIT_SYM[c.suit];
+    var p = S.cardPoints(c);
+    var corner = '<b>' + lbl + '</b><i>' + sym + '</i>';
+    return '<div class="card ' + (red ? 'red ' : '') + (cls || '') + '" ' + (attrs || '') + '>' +
+      '<span class="c tl">' + corner + '</span><span class="mid">' + sym + '</span><span class="c br">' + corner + '</span>' +
+      (p ? '<span class="pt">' + p + '</span>' : '') + '</div>';
+  }
+  function fanStyle(i, n) {
+    var mid = (n - 1) / 2, d = i - mid;
+    return 'style="--r:' + (d * 2.2).toFixed(1) + 'deg;--y:' + (d * d * 0.35).toFixed(1) + 'px;z-index:' + i + '"';
+  }
+  function backHtml() { return '<div class="card back"></div>'; }
+
+  function tn(v, t) { return v.mode === 'open2' ? sname(v, t) : 'Team ' + TEAM[t]; }
+  function sname(v, s) { return v.seats[s] ? esc(v.seats[s].name) : (v.vacated && v.vacated[s] ? esc(v.vacated[s]) + ' (left)' : 'Seat ' + s); }
+  function logText(v, line) {
+    return esc(line).replace(/Seat (\d)/g, function (_, d) { return '<b>' + sname(v, Number(d)) + '</b>'; });
+  }
+  function initial(v, s) { return v.seats[s] && v.seats[s].name ? esc(v.seats[s].name.charAt(0).toUpperCase()) : '?'; }
+  function avatar(v, s) {
+    var o = v.seats[s];
+    return '<div class="av ' + (o ? 't' + TEAM[S.teamOf(s)] : 'empty') + '">' + initial(v, s) +
+      (o ? '<span class="on ' + (o.online ? 'ok' : '') + '"></span>' : '') + '</div>';
+  }
+
+  // Every card the player may play now: hand cards plus the face-up top card of each of their piles.
+  function myPlayable(v) {
+    var r = v.round, out = r.hand.slice();
+    if (r.stacks && v.you.seat >= 0 && r.stacks[v.you.seat]) r.stacks[v.you.seat].forEach(function (s) { if (s.top) out.push(s.top); });
+    return out;
+  }
+
+  // Face-down cards of a pile peek out behind the face-up top card (cascade).
+  function cascade(k) {
+    var h = '';
+    for (var i = 1; i <= k; i++) h += '<span class="bk" style="--i:' + i + '"></span>';
+    return h;
+  }
+
+  function stacksHtml(v, seat, mine, myTurn) {
+    var st = v.round.stacks && v.round.stacks[seat];
+    if (!st) return '';
+    var h = '<div class="stacks' + (mine ? '' : ' opp') + '">' + st.map(function (s) {
+      if (!s.count) return '<div class="stack empty"></div>';
+      if (!s.top) {
+        // piles are face-down until the bidder has made their first play (throw, capture or build)
+        return '<div class="stack" style="--k:' + (s.count - 1) + '">' + cascade(s.count - 1) + backHtml() + '<span class="scnt">' + s.count + '</span></div>';
+      }
+      var can = mine && myTurn;
+      return '<div class="stack" style="--k:' + (s.count - 1) + '">' + cascade(s.count - 1) +
+        cardHtml(s.top, (can ? 'clickable ' : '') + (ui.sel === s.top.id ? 'sel' : ''), can ? 'data-card="' + s.top.id + '"' : '') +
+        '<span class="scnt">' + s.count + '</span></div>';
+    }).join('') + '</div>';
+    return h;
+  }
+
+  function pseudo(v) {
+    var r = v.round, hands = [[], [], [], []];
+    if (v.you.seat >= 0) hands[v.you.seat] = myPlayable(v);
+    return { mode: v.mode, phase: r.phase, current: r.current, turnCount: r.turnCount, bid: r.bid, floor: r.floor, hands: hands };
+  }
+
+  function buildMove(v, kind) {
+    var loose = [], houses = [];
+    ui.floorSel.forEach(function (id) { (id.indexOf('house') === 0 ? houses : loose).push(id); });
+    if (kind === 'throw') { loose = []; houses = []; }
+    return { seat: v.you.seat, cardId: ui.sel, kind: kind, looseIds: loose, houseIds: houses };
+  }
+
+  /* ---------- screens ---------- */
+
+  function render() {
+    // keep typed values on the home screen across re-renders
+    if (!ui.sess) { app.innerHTML = homeHtml(); return; }
+    var v = ui.view;
+    if (!v) {
+      app.innerHTML = '<div class="hero"><h1>SEEP</h1><p>Connecting to game <b>' + esc(ui.sess.room) + '</b>... (' + esc(ui.conn) + ')</p><br><button class="btn ghost" data-leave>Cancel</button></div>';
+      return;
+    }
+    var scroll = window.scrollY;
+    app.innerHTML = (v.kind === 'lobby' ? lobbyHtml(v) : gameHtml(v)) + settingsModal();
+    window.scrollTo(0, scroll);
+  }
+
+  /* ---------- display settings (per device) ---------- */
+
+  ui.prefs = Object.assign({ ts: 100, cs: 100 }, load('seep-prefs') || {});
+  function applyPrefs() {
+    var d = document.documentElement;
+    d.style.setProperty('--ts', ui.prefs.ts / 100);
+    d.style.setProperty('--cs', ui.prefs.cs / 100);
+  }
+  applyPrefs();
+
+  function settingsHtml() {
+    return '<h3>Display</h3><p>Make the text and cards bigger or smaller for your screen. This only changes your own device.</p>' +
+      '<div class="field"><label>Text size <b data-prefval="ts">' + ui.prefs.ts + '%</b></label><input type="range" min="80" max="160" step="5" value="' + ui.prefs.ts + '" data-pref="ts"></div>' +
+      '<div class="field"><label>Card size <b data-prefval="cs">' + ui.prefs.cs + '%</b></label><input type="range" min="70" max="160" step="5" value="' + ui.prefs.cs + '" data-pref="cs"></div>' +
+      '<div class="prefprev">' + cardHtml({ id: 'QH', suit: 'H', rank: 12 }, '') + cardHtml({ id: 'KS', suit: 'S', rank: 13 }, '') + '<span class="sample">Sample text</span></div>';
+  }
+
+  function settingsModal() {
+    if (!ui.showSettings) return '';
+    return '<div class="modal" data-closeset><div class="box">' + settingsHtml() + '<br><button class="btn" data-closeset>Done</button></div></div>';
+  }
+
+  function homeHtml() {
+    var name = load('seep-name') || '';
+    var room = (new URLSearchParams(location.search).get('room') || '').toUpperCase();
+    return '<div class="hero"><div class="suits">\u2660 \u2665 \u2666 \u2663</div><h1>SEEP</h1>' +
+      '<p>The classic four-player partnership card game. Everyone plays from their own phone.</p></div>' +
+      '<div class="card-panel"><div class="field"><label>Your name</label><input id="name" maxlength="16" value="' + esc(name) + '" placeholder="Enter your name" autocomplete="off"></div>' +
+      '<div class="err">' + esc(ui.screenMsg) + '</div></div>' +
+      '<div class="card-panel">' + settingsHtml() + '</div>' +
+      '<div class="card-panel"><h3>Host a game</h3><p>Start a table and share the code. Keep this page open while you play.</p>' +
+      '<div class="modes"><button class="mode" data-create="seep4"><b>4-Player Seep</b></button>' +
+      '<button class="mode" data-create="open2"><b>2-Player Open Seep</b></button></div></div>' +
+      '<div class="card-panel"><h3>Join a game</h3><p>Enter the 4-letter code from your host.</p>' +
+      '<div class="joinrow"><input id="code" maxlength="4" value="' + esc(room) + '" placeholder="CODE" autocomplete="off"><button class="btn lg" data-join>Join</button></div></div>';
+  }
+
+  function topbar(v) {
+    var conn = ui.sess.host ? ui.conn : (ui.conn === 'online' && !ui.hostOnline ? 'host offline' : ui.conn);
+    return '<div class="topbar"><span class="brand">SEEP</span><span class="pill">' + (v.mode === 'open2' ? 'Open 2P' : '4P') + '</span><span class="pill">Table <b>' + esc(v.code) + '</b></span>' +
+      '<span class="pill"><span class="dot ' + (conn === 'online' ? 'ok' : 'bad') + '"></span>' + esc(conn) + '</span><span class="spacer"></span>' +
+      '<button class="btn ghost sm" data-settings title="Text and card size">Aa</button>' +
+      (v.kind === 'game' && v.you.host ? '<button class="btn ghost sm" data-reset>Reset</button>' : '') +
+      '<button class="btn ghost sm" data-leave>Leave</button></div>';
+  }
+
+  function lobbyHtml(v) {
+    var h = topbar(v);
+    h += '<div class="card-panel"><div class="codebox"><div class="lbl">Game code</div><div class="code">' + esc(v.code) + '</div></div>';
+    if (v.you.host) {
+      var local = /^(localhost|127\.|\[::1\])/.test(location.hostname);
+      var port = location.port ? ':' + location.port : '';
+      var bases = local ? (ui.ips.length ? ui.ips : [location.hostname]).map(function (ip) { return 'http://' + ip + port; }) : [location.origin];
+      h += '<p class="note" style="text-align:center">' + (local ? 'Players open one of these links on their phones (same Wi-Fi):' : 'Share this link with the other players:') + '</p>' +
+        bases.map(function (b) { return '<div class="link">' + esc(b) + '/?room=' + esc(v.code) + '</div>'; }).join('');
+    } else h += '<p class="note" style="text-align:center">You are in. Pick a seat.</p>';
+    h += '</div><div class="card-panel"><h3>Choose your seat</h3><p>' + (v.mode === 'open2' ? 'Two players head to head. Seat 0 bids first.' : 'Turns go 0 &rarr; 1 &rarr; 2 &rarr; 3. Partners sit opposite: seats 0 &amp; 2 are Team A, seats 1 &amp; 3 are Team B.') + '</p><div class="seatgrid">';
+    for (var s = 0; s < v.n; s++) {
+      var o = v.seats[s], mine = v.you.seat === s;
+      h += '<button class="seatbtn t' + TEAM[S.teamOf(s)] + (mine ? ' mine' : '') + (o ? '' : ' empty') + '" data-sit="' + s + '"' + (o && !mine ? ' disabled' : '') + '>' +
+        (mine ? '<span class="you">YOU</span>' : '') + avatar(v, s) + '<div class="team">Seat ' + s + (v.mode === 'open2' ? '' : ' &middot; Team ' + TEAM[S.teamOf(s)]) + '</div>' +
+        '<span class="nm">' + (o ? esc(o.name) + (o.online ? '' : ' (offline)') : 'Tap to sit') + '</span></button>';
+    }
+    h += '</div>';
+    var full = v.seats.every(Boolean);
+    if (v.you.host) h += '<button class="btn lg" data-start style="width:100%"' + (full ? '' : ' disabled') + '>Start game</button>' + (full ? '' : '<p class="note" style="text-align:center">Waiting for all ' + v.n + ' seats to be filled</p>');
+    else h += '<p class="note" style="text-align:center">Waiting for the host to start...</p>';
+    return h + '<div class="err">' + esc(ui.msg) + '</div></div>';
+  }
+
+  function gameHtml(v) {
+    var r = v.round, me = v.you.seat, base = me >= 0 ? me : 0;
+    var h = topbar(v);
+    h += alertsHtml(v);
+    var sc = v.match.scores.slice(), lead;
+    if (r.phase !== 'over') sc = [r.piles[0].points + r.seeps[0], r.piles[1].points + r.seeps[1]];
+    lead = sc[0] - sc[1];
+    var pct = Math.min(Math.abs(lead), 100) / 2;
+    var meSeat = me;
+    var open2 = v.mode === 'open2';
+    var tag = function (t) { return me >= 0 && S.teamOf(me) === t ? ' (you)' : ''; };
+    h += '<div class="scoreboard"><div class="team A"><span>' + tn(v, 0) + tag(0) + '</span><b>' + sc[0] + '</b><small>' + v.match.wins[0] + ' won</small></div>' +
+      '<div><div class="leadbar"><div class="mid"></div>' + (lead > 0 ? '<div class="fill A" style="width:' + pct + '%"></div>' : '') + (lead < 0 ? '<div class="fill B" style="width:' + pct + '%"></div>' : '') + '</div>' +
+      '<span class="leadtxt">' + (lead === 0 ? 'Tied' : tn(v, lead > 0 ? 0 : 1) + ' +' + Math.abs(lead)) + ' &middot; ' + 'one deal, highest total wins' + '</span></div>' +
+      '<div class="team B"><span>' + tn(v, 1) + tag(1) + '</span><b>' + sc[1] + '</b><small>' + v.match.wins[1] + ' won</small></div></div>';
+    h += '<div class="meta">Round <b>' + v.match.roundNo + '</b>' +
+      (r.bid ? ' &middot; Bid <b>' + S.RANK_LABEL[r.bid] + '</b>' : '') + '</div>';
+    if (v.match.winner !== null) h += summaryHtml(v);
+    h += houseViewer(v);
+
+    h += '<div class="opps' + (open2 ? ' two open' : '') + '">' + (open2 ? [(base + 1) % 2] : [(base + 3) % 4, (base + 2) % 4, (base + 1) % 4]).map(function (s) { return seatHtml(v, s, base); }).join('') + '</div>';
+
+    if (open2 && r.stacks) h += '<div class="oppstacks">' + stacksHtml(v, (base + 1) % 2, false, false) + '</div>';
+    var myTurn = r.phase === 'play' && r.current === me;
+    h += tableHtml(v, myTurn);
+    if (open2 && r.stacks && me >= 0) h += '<div class="mystacks">' + stacksHtml(v, me, true, myTurn) + '</div>';
+    h += handHtml(v, myTurn);
+    h += '<div class="piles"><div class="pile A"><div class="t">' + tn(v, 0) + ' pile</div><b>' + r.piles[0].count + '</b> cards &middot; <b>' + r.piles[0].points + '</b> pts &middot; seep <b>' + r.seeps[0] + '</b></div>' +
+      '<div class="pile B"><div class="t">' + tn(v, 1) + ' pile</div><b>' + r.piles[1].count + '</b> cards &middot; <b>' + r.piles[1].points + '</b> pts &middot; seep <b>' + r.seeps[1] + '</b></div></div>';
+    return h;
+  }
+
+  function alertsHtml(v) {
+    var h = '';
+    for (var s = 0; s < v.n; s++) {
+      var o = v.seats[s];
+      if (!o) {
+        h += '<div class="alert"><b>' + (v.vacated && v.vacated[s] ? esc(v.vacated[s]) + ' left the game.' : 'Seat ' + s + ' is empty.') + '</b> The game is paused until someone takes the seat.' +
+          (v.you.seat < 0 ? ' <button class="btn sm" data-sit="' + s + '">Take Seat ' + s + '</button>' : '') + '</div>';
+      } else if (!o.online) {
+        h += '<div class="alert"><b>' + esc(o.name) + ' lost connection.</b> Waiting for them to reconnect.</div>';
+      }
+    }
+    return h;
+  }
+
+  function seatHtml(v, s, base) {
+    var r = v.round;
+    var rel = v.mode !== 'open2' && s === (base + 2) % 4 ? 'Partner' : 'Opponent';
+    return '<div class="pl' + (r.phase === 'play' && r.current === s ? ' active' : '') + '">' +
+      '<div class="tags">' + (s === r.dealer ? '<span class="tg d">D</span>' : '') + (s === r.bidder ? '<span class="tg b">BID</span>' : '') + '</div>' +
+      avatar(v, s) + '<div class="nm">' + sname(v, s) + '</div><div class="rl">' + rel + '</div>' +
+      '<div class="cnt"><span class="mini-back"></span>' + (v.mode === 'open2'
+        ? '<b>' + r.handOnlyCounts[s] + '</b>&nbsp;secret card' + (r.handOnlyCounts[s] === 1 ? '' : 's')
+        : r.handCounts[s] + ' cards') + '</div></div>';
+  }
+
+  function statusHtml(v, myTurn) {
+    var r = v.round;
+    if (r.phase === 'bid') return r.bidder === v.you.seat ? '<span class="s mine">You are the bidder</span>' : '<span class="s">' + sname(v, r.bidder) + ' is bidding...</span>';
+    if (r.phase === 'play') return myTurn ? '<span class="s mine">Your turn</span>' : '<span class="s">Waiting for ' + sname(v, r.current) + '</span>';
+    return '<span class="s">Round over</span>';
+  }
+
+  function tableHtml(v, myTurn) {
+    var r = v.round;
+    var hint = {};
+    var sc = myTurn ? myPlayable(v).filter(function (c) { return c.id === ui.sel; })[0] : null;
+    function mark(id, cls) { if ((hint[id] || '').indexOf(cls) < 0) hint[id] = (hint[id] || '') + ' ' + cls; }
+    if (sc) {
+      S.enumerateMoves(pseudo(v), v.you.seat, sc.id).forEach(function (m) {
+        if (m.kind === 'throw') return;
+        var cls = m.kind === 'capture' ? 'hint-cap' : (m.kind === 'cement' ? 'hint-cement' : 'hint-build');
+        m.looseIds.concat(m.houseIds).forEach(function (id) { mark(id, cls); });
+      });
+    }
+    var last = r.log.length ? r.log[r.log.length - 1] : '';
+    var h = '<div class="table">' + (r.floorRevealed && r.turnCount > 0 ? '<div class="ticker">' + logText(v, last) + '</div>' : '') +
+      '<div class="status">' + statusHtml(v, myTurn) + '</div>';
+    if (!r.floorRevealed) {
+      h += '<div class="zone"><h4>Floor &middot; face down</h4><div class="row">';
+      for (var i = 0; i < r.hiddenFloorCount; i++) h += backHtml();
+      return h + '</div></div><div class="ticker" style="position:static;max-width:none;text-align:center;margin-top:8px">Cards turn face-up when the bidder announces a bid.</div></div>';
+    }
+    var click = sc ? 'clickable ' : '';
+    h += '<div class="zone"><h4>Loose cards</h4><div class="row">' + (r.floor.loose.length ? r.floor.loose.map(function (c) {
+      return cardHtml(c, click + (ui.floorSel.indexOf(c.id) >= 0 ? 'fsel ' : '') + (hint[c.id] || ''), 'data-floor="' + c.id + '"');
+    }).join('') : '<span class="empty-note">Floor is clear</span>') + '</div></div>';
+    h += '<div class="zone"><h4>Houses</h4><div class="row">' + (r.floor.houses.length ? r.floor.houses.map(function (x) {
+      var cls = (x.cemented ? 'locked ' : '') + (sc ? 'clickable ' : '') + (ui.floorSel.indexOf(x.id) >= 0 ? 'fsel ' : '') + (hint[x.id] || '');
+      return '<div class="hp" data-floor="' + x.id + '"><div class="face ' + cls + '"><b>' + x.value + '</b>' + (x.cemented ? '<span class="lk">\uD83D\uDD12</span>' : '') +
+        '<span class="hcnt">' + x.cards.length + '</span></div>' +
+        '<button class="eye" data-viewhouse="' + x.id + '" title="See the cards in this pile">\uD83D\uDD0D</button></div>';
+    }).join('') : '<span class="empty-note">No houses</span>') + '</div></div>';
+    if (sc) h += '<div class="legend"><span><i style="background:#ffd84a"></i>capture</span><span><i style="background:#46e39b"></i>build / upgrade</span><span><i style="background:#4aa8ff"></i>selected</span></div>';
+    return h + '</div>';
+  }
+
+  function handHtml(v, myTurn) {
+    var r = v.round, me = v.you.seat;
+    if (me < 0) return '<div class="handwrap"><p class="tip">You are watching this game.</p></div>';
+    var hand = r.hand.slice().sort(function (a, b) { return a.suit === b.suit ? a.rank - b.rank : S.SUITS.indexOf(a.suit) - S.SUITS.indexOf(b.suit); });
+    var h = '<div class="handwrap"><h4><span>Your hand</span><span>' + hand.length + ' cards</span></h4>';
+    if (r.phase === 'bid') {
+      if (r.bidder !== me) {
+        if (hand.length) return h + '<div class="hand" style="--n:' + hand.length + '">' + hand.map(function (c, i) { return cardHtml(c, 'fan', fanStyle(i, hand.length)); }).join('') + '</div><p class="tip">Waiting for ' + sname(v, r.bidder) + ' to bid.</p></div>';
+        return h + '<p class="tip">The bidder is choosing a bid.</p></div>';
+      }
+      h += '<div class="hand" style="--n:' + hand.length + '">' + hand.map(function (c, i) { return c.rank >= 9 ? cardHtml(c, 'fan clickable', 'data-bid="' + c.rank + '" ' + fanStyle(i, hand.length)) : cardHtml(c, 'fan disabled', fanStyle(i, hand.length)); }).join('') + '</div>' +
+        '<p class="tip">' + 'Floor is face-down. ' + 'Tap a card of 9 or higher to announce its value as your bid. You must then play a card of that value first.</p>' +
+        '<div class="msg">' + esc(ui.msg) + '</div></div>';
+      return h;
+    }
+    h += '<div class="hand" style="--n:' + hand.length + '">' + hand.map(function (c, i) {
+      var can = myTurn;
+      return cardHtml(c, 'fan ' + (can ? 'clickable ' : (myTurn ? 'disabled ' : '')) + (ui.sel === c.id ? 'sel' : ''), (can ? 'data-card="' + c.id + '" ' : '') + fanStyle(i, hand.length));
+    }).join('') + '</div>';
+    if (!myTurn) return h + '</div>';
+    if (r.turnCount === 0) h += '<p class="tip">First play: play a card of your bid value (' + S.RANK_LABEL[r.bid] + '), or use any other card to build a house of ' + S.RANK_LABEL[r.bid] + '.</p>';
+    var sel = myPlayable(v).filter(function (c) { return c.id === ui.sel; })[0];
+    if (!sel) return h + '<p class="tip">Tap a card to play it. Matching captures and builds light up on the table.</p><div class="msg">' + esc(ui.msg) + '</div></div>';
+    h += '</div>';
+    var ps = pseudo(v);
+    h += '<div class="tray"><div class="ttl">Playing <b>' + S.cardLabel(sel) + '</b> &middot; tap table cards to select them, then choose:</div><div class="acts">';
+    var all = S.enumerateMoves(ps, me, sel.id), avail = {};
+    all.forEach(function (m) { avail[m.kind] = true; });
+    // only offer the actions this card can actually do (for example just Capture and Build)
+    ['capture', 'build', 'upgrade', 'throw'].forEach(function (k) {
+      if (!avail[k]) return;
+      var res = S.validateMove(ps, buildMove(v, k));
+      h += '<button class="btn a-' + k + '" data-act="' + k + '"' + (res.ok ? '' : ' disabled title="' + esc(res.error) + '"') + '>' + KIND_NAME[k] + '</button>';
+    });
+    h += '<button class="btn ghost" data-clear>Clear</button></div>';
+    ui.hints = all.filter(function (m) { return m.kind !== 'throw'; });
+    if (ui.hints.length) {
+      h += '<div class="chips">' + ui.hints.slice(0, 40).map(function (m, i) {
+        return '<button class="chip k-' + m.kind + '" data-hint="' + i + '">' + esc(S.describeMove(ps, Object.assign({ seat: me }, m))) + '</button>';
+      }).join('') + '</div>';
+    } else h += '<div class="ttl" style="margin-top:8px">No captures or builds for this card. You can throw it.</div>';
+    return h + '<div class="msg">' + esc(ui.msg) + '</div></div>';
+  }
+
+  // Tap a house pile (or its magnifier) to see every card inside it.
+  function houseViewer(v) {
+    if (!ui.viewHouse || !v.round || !v.round.floor) return '';
+    var x = v.round.floor.houses.filter(function (hh) { return hh.id === ui.viewHouse; })[0];
+    if (!x) { ui.viewHouse = null; return ''; }
+    return '<div class="modal" data-closeview><div class="box"><h3>' + (x.cemented ? '\uD83D\uDD12 Locked House: ' : 'House: ') + x.value + '</h3><p>' + x.cards.length + ' cards' +
+      (x.cemented ? '. Only a card of value ' + x.value + ' can capture this pile.' : '.') + '</p><div class="row" style="justify-content:center">' +
+      x.cards.map(function (c) { return cardHtml(c, ''); }).join('') + '</div><br><button class="btn" data-closeview>Close</button></div></div>';
+  }
+
+  // End of game: which player picked up which cards (scoring cards are outlined in gold).
+  function capturesHtml(v) {
+    var caps = v.round.captures;
+    if (!caps) return '';
+    var h = '<div class="caps"><div class="stklbl" style="text-align:left">Who picked up what</div>';
+    for (var s = 0; s < caps.length; s++) {
+      var cs = caps[s], pts = S.sumPoints(cs);
+      h += '<details class="capdet"><summary><b>' + sname(v, s) + '</b>' + (v.mode === 'open2' ? '' : ' (Team ' + TEAM[S.teamOf(s)] + ')') +
+        ' &middot; ' + cs.length + ' cards &middot; <b>' + pts + '</b> pts</summary><div class="row" style="justify-content:flex-start;margin-top:8px">' +
+        (cs.length ? cs.map(function (c) { return cardHtml(c, 'mini' + (S.cardPoints(c) ? ' scoring' : '')); }).join('') : '<span class="empty-note">Nothing picked up</span>') +
+        '</div></details>';
+    }
+    return h + '</div>';
+  }
+
+  function summaryHtml(v) {
+    var x = v.round.result, open2 = v.mode === 'open2', won = v.match.winner;
+    var title = won < 0 ? 'It\'s a draw!' : (open2 ? esc(sname(v, won)) + ' wins!' : 'Team ' + TEAM[won] + ' wins!');
+    var h = '<div class="modal"><div class="box"><div class="trophy">\uD83C\uDFC6</div><h3>' + title + '</h3><p>' + esc(open2 ? '' : v.match.reason) + '</p>' +
+      '<table><tr><th></th><th class="A">' + tn(v, 0) + '</th><th class="B">' + tn(v, 1) + '</th></tr>' +
+      '<tr><td>Card points</td><td>' + x.cardPoints[0] + '</td><td>' + x.cardPoints[1] + '</td></tr>' +
+      '<tr><td>Seep bonus</td><td>' + x.seeps[0] + '</td><td>' + x.seeps[1] + '</td></tr>' +
+      '<tr class="tot"><td>Total</td><td>' + x.totals[0] + '</td><td>' + x.totals[1] + '</td></tr></table>';
+    h += capturesHtml(v);
+    h += '<p class="note">' + (v.match.nextDealer === null || v.match.nextDealer === undefined ? '' : sname(v, v.match.nextDealer) + ' deals next.') + '</p>';
+    h += v.you.seat >= 0 ? '<button class="btn lg" data-next>Start a new round</button>' : '';
+    return h + '</div></div>';
+  }
+  /* ---------- events ---------- */
+
+  app.addEventListener('click', function (e) {
+    var t = e.target.closest('[data-settings],[data-closeset],[data-reset],[data-viewhouse],[data-closeview],[data-bid],[data-card],[data-floor],[data-act],[data-hint],[data-clear],[data-next],[data-newmatch],[data-sit],[data-start],[data-leave],[data-create],[data-join]');
+    if (!t || t.disabled) return;
+    var v = ui.view;
+    ui.msg = '';
+    if (t.hasAttribute('data-create') || t.hasAttribute('data-join')) {
+      var name = (document.getElementById('name').value || '').trim().slice(0, 16);
+      if (!name) { ui.screenMsg = 'Enter your name first.'; render(); return; }
+      save('seep-name', name);
+      ui.screenMsg = '';
+      if (t.hasAttribute('data-create')) startHostSession(name, t.getAttribute('data-create') || 'seep4');
+      else joinSession(name, document.getElementById('code').value);
+      return;
+    }
+    if (t.hasAttribute('data-leave')) { if (confirm('Leave this game?')) leave(); return; }
+    if (!v) return;
+    if (t.hasAttribute('data-settings')) { ui.showSettings = true; render(); return; }
+    if (t.hasAttribute('data-closeset')) {
+      if (e.target.closest('.box') && !e.target.closest('button')) return;
+      ui.showSettings = false; render(); return;
+    }
+    if (t.hasAttribute('data-reset')) {
+      if (confirm('Reset the game for everyone? This throws away the current deal and starts a fresh one.')) { ui.sel = null; ui.floorSel = []; dispatch({ type: 'reset' }); }
+      return;
+    }
+    if (t.hasAttribute('data-viewhouse')) { ui.viewHouse = t.getAttribute('data-viewhouse'); render(); return; }
+    if (t.hasAttribute('data-closeview')) {
+      if (e.target.closest('.box') && !e.target.closest('button')) return;
+      ui.viewHouse = null; render(); return;
+    }
+    if (t.hasAttribute('data-sit')) { dispatch({ type: 'sit', seat: Number(t.getAttribute('data-sit')) }); return; }
+    if (t.hasAttribute('data-start')) { dispatch({ type: 'start' }); return; }
+    if (t.hasAttribute('data-next')) { dispatch({ type: 'next' }); return; }
+    if (t.hasAttribute('data-newmatch')) { dispatch({ type: 'newmatch' }); return; }
+    if (t.hasAttribute('data-bid')) { dispatch({ type: 'bid', value: Number(t.getAttribute('data-bid')) }); return; }
+    if (t.hasAttribute('data-card')) {
+      var id = t.getAttribute('data-card');
+      ui.sel = ui.sel === id ? null : id; ui.floorSel = [];
+    } else if (t.hasAttribute('data-floor')) {
+      var fid = t.getAttribute('data-floor'), i = ui.floorSel.indexOf(fid);
+      if (!ui.sel) { if (fid.indexOf('house') === 0) { ui.viewHouse = fid; render(); } return; }
+      if (i >= 0) ui.floorSel.splice(i, 1); else ui.floorSel.push(fid);
+    } else if (t.hasAttribute('data-clear')) {
+      ui.floorSel = [];
+    } else if (t.hasAttribute('data-hint')) {
+      var m = ui.hints[Number(t.getAttribute('data-hint'))];
+      if (m) ui.floorSel = m.looseIds.concat(m.houseIds);
+    } else if (t.hasAttribute('data-act')) {
+      var mv = buildMove(v, t.getAttribute('data-act'));
+      var chk = S.validateMove(pseudo(v), mv);
+      if (!chk.ok) ui.msg = chk.error;
+      else { ui.sel = null; ui.floorSel = []; dispatch({ type: 'move', move: mv }); return; }
+    }
+    render();
+  });
+
+  // live text/card size sliders (no re-render while dragging)
+  app.addEventListener('input', function (e) {
+    var k = e.target.getAttribute && e.target.getAttribute('data-pref');
+    if (!k) return;
+    ui.prefs[k] = Number(e.target.value);
+    save('seep-prefs', ui.prefs);
+    applyPrefs();
+    var labels = app.querySelectorAll('[data-prefval="' + k + '"]');
+    for (var i = 0; i < labels.length; i++) labels[i].textContent = ui.prefs[k] + '%';
+  });
+
+  if (!resume()) render();
+})();
