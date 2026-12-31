@@ -298,8 +298,8 @@
           return fail('Selected loose cards must form sets that each total ' + v);
         if (open2) {
           var missL = r.floor.loose.some(function (c) { return c.rank === v && loose.indexOf(c) < 0; });
-          var missH = r.floor.houses.some(function (x) { return x.value === v && houses.indexOf(x) < 0; });
-          if (missL || missH) return fail('You must capture every loose card and house of value ' + v);
+          // loose cards of the same value must be taken; a house of that value is optional (you may take it or the sets instead)
+          if (missL) return fail('You must capture every loose card of value ' + v + ' on the table');
         }
         return Object.assign({ ok: true }, info);
       case 'build': {
@@ -359,25 +359,61 @@
     items.forEach(function (it) { var i = arr.indexOf(it); if (i >= 0) arr.splice(i, 1); });
   }
 
+  // Split cards into sets that each add up to `target` (for readable text such as "3 + 4, 5 + 2").
+  function splitSets(cards, target) {
+    var n = cards.length, used = [], res = [], vals = cards.map(cardValue), z;
+    for (z = 0; z < n; z++) used.push(false);
+    function go() {
+      var i = used.indexOf(false);
+      if (i < 0) return true;
+      used[i] = true;
+      if (fill(i + 1, target - vals[i], [cards[i]])) return true;
+      used[i] = false;
+      return false;
+    }
+    function fill(start, rem, cur) {
+      if (rem === 0) { res.push(cur.slice()); if (go()) return true; res.pop(); return false; }
+      for (var j = start; j < n; j++) {
+        if (used[j] || vals[j] > rem) continue;
+        used[j] = true; cur.push(cards[j]);
+        if (fill(j + 1, rem - vals[j], cur)) return true;
+        cur.pop(); used[j] = false;
+      }
+      return false;
+    }
+    return n && go() ? res : (n ? [cards.slice()] : []);
+  }
+  function plus(cards) { return cards.map(cardLabel).join(' + '); }
+
+  // Short description of a move, e.g. "Build 2\u2660 + 7\u2666 + 5\u2663 for 13" or "Capture with 7\u2660: 3\u2666 + 4\u2663".
   function describeMove(r, m) {
     var L = lookup(r, m);
     if (!L.ok) return '';
-    var parts = L.loose.map(cardLabel).concat(L.houses.map(function (h) { return 'House ' + h.value; }));
-    var base = cardLabel(L.card);
+    var base = cardLabel(L.card), v = L.card.rank;
+    var houseTxt = L.houses.map(function (h) { return 'House ' + h.value; });
     switch (m.kind) {
       case 'throw': return 'Throw ' + base;
-      case 'capture': return 'Capture with ' + base + ': ' + parts.join(', ');
-      case 'build': {
-        var bi = buildInfo(L.card, L.loose, L.rest, r.floor.loose);
-        var more = bi.ok && bi.extra && bi.extra.length ? ' (also takes ' + bi.extra.map(cardLabel).join(', ') + ')' : '';
-        return (bi.ok && bi.cemented ? 'Build locked house ' + bi.value : 'Build house') + ' with ' + base + ' + ' + parts.join(', ') + more;
+      case 'capture': {
+        var sets = splitSets(L.loose, v).map(plus).concat(houseTxt);
+        return 'Capture with ' + base + ': ' + sets.join(', ');
       }
-      case 'cement': return 'Cement House ' + L.houses[0].value + ' with ' + base + (L.loose.length ? ' + ' + L.loose.map(cardLabel).join(', ') : '');
-      case 'upgrade': return 'Upgrade House ' + L.houses[0].value + ' with ' + base + (L.loose.length ? ' + ' + L.loose.map(cardLabel).join(', ') : '');
+      case 'build': {
+        if (!L.loose.length && L.houses.length) return 'Build ' + base + ' onto House ' + L.houses[0].value + ' (locks it)';
+        var bi = buildInfo(L.card, L.loose, L.rest, r.floor.loose, (r.turnCount === 0 && v !== r.bid) ? r.bid : 0);
+        var txt = 'Build ' + plus([L.card].concat(L.loose)) + (L.houses.length ? ' + ' + houseTxt.join(' + ') : '');
+        if (!bi.ok) return txt;
+        txt += ' for ' + (bi.cemented && bi.value < 13 ? 'locked ' : '') + bi.value; // a 13 is always final, so only the other values say "locked"
+        if (bi.extra && bi.extra.length) txt += ' (also takes ' + splitSets(bi.extra, bi.value).map(plus).join(', ') + ')';
+        return txt;
+      }
+      case 'cement': return 'Add ' + plus([L.card].concat(L.loose)) + ' to House ' + L.houses[0].value;
+      case 'upgrade': {
+        var nv = L.houses[0].value + v + sumValues(L.loose);
+        return 'Raise House ' + L.houses[0].value + ' to ' + nv + ' with ' + plus([L.card].concat(L.loose));
+      }
     }
     return '';
   }
-
   function applyMove(r, m) {
     var v = validateMove(r, m);
     if (!v.ok) return v;
@@ -545,6 +581,7 @@
     (function rec(start, used) {
       if (budget <= 0) return;
       if (used.length || hs.length) { budget--; push(mk('capture', used.slice(), hs)); }
+      if (used.length && hs.length) { push(mk('capture', used.slice(), [])); } // the house is optional
       for (var k = start; k < combos.length; k++) {
         var combo = combos[k];
         if (combo.some(function (i) { return used.indexOf(i) >= 0; })) continue;
