@@ -1,0 +1,12 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="style.css"></head><body><div id="app"></div>
+<script src="engine.js"></script><script src="host.js"></script>
+<script>
+var S=Seep,T=['hosttokenhost0000000','tok1aaaaaaaaaaaaaaa'];
+var H=SeepHost.createHost('ABCD',T[0],null,'open2');
+H.handle(T[0],{type:'hello',name:'Mac'});H.setOnline(T[0],true);H.handle(T[0],{type:'sit',seat:0});
+H.handle(T[1],{type:'hello',name:'Maya'});
+localStorage.setItem('seep-host-ABCD',JSON.stringify(H.serialize()));
+localStorage.setItem('seep-session',JSON.stringify({token:T[0],name:'Mac',room:'ABCD',host:true}));
+window.EventSource=function(){var s=this;setTimeout(function(){s.onopen&&s.onopen()},10);this.close=function(){}};
+window.fetch=function(u){u=String(u);if(u.indexOf('/api/info')>=0)return Promise.resolve({json:function(){return Promise.resolve([])}});return Promise.resolve({ok:true,text:function(){return Promise.resolve('ok')}})};
+</script><script src="ui.js"></script></body></html>
