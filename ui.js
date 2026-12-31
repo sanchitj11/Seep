@@ -619,11 +619,11 @@
       h += '<p class="note" style="text-align:center">' + (local ? 'Players open one of these links on their phones (same Wi-Fi):' : 'Share this link with the other players:') + '</p>' +
         bases.map(function (b) { return '<div class="link">' + esc(b) + '/?room=' + esc(v.code) + '</div>'; }).join('');
     } else h += '<p class="note" style="text-align:center">You are in. Pick a seat.</p>';
-    h += '</div><div class="card-panel"><h3>Choose your seat</h3><p>' + (v.mode === 'open2' ? 'Two players head to head. Seat 0 bids first.' : 'Partners sit across from each other: seat 0 faces seat 2 (Team A) and seat 1 faces seat 3 (Team B). Turns go counter-clockwise: 0 &rarr; 1 &rarr; 2 &rarr; 3.') + '</p><div class="' + (v.mode === 'open2' ? 'seatgrid' : 'seatring') + '">';
+    h += '</div><div class="card-panel"><h3>Choose your seat</h3><p>' + (v.mode === 'open2' ? 'Two players head to head. Seat 0 bids first.' : (v.you.seat >= 0 ? 'You are at the bottom and your partner sits straight across from you. The table is shown the way you will see it in the game. ' : 'Partners sit across from each other: seat 0 faces seat 2 (Team A) and seat 1 faces seat 3 (Team B). Pick your seat and the table turns so you are at the bottom. ') + 'Turns go counter-clockwise: 0 &rarr; 1 &rarr; 2 &rarr; 3.') + '</p><div class="' + (v.mode === 'open2' ? 'seatgrid' : 'seatring') + '">';
     for (var s = 0; s < v.n; s++) {
       var o = v.seats[s], mine = v.you.seat === s;
-      h += '<button class="seatbtn t' + TEAM[S.teamOf(s)] + (mine ? ' mine' : '') + (o ? '' : ' empty') + '" style="grid-area:s' + s + '" data-sit="' + s + '"' + (o && !mine ? ' disabled' : '') + '>' +
-        (mine ? '<span class="you">YOU</span>' : '') + avatar(v, s) + '<div class="team">Seat ' + s + (v.mode === 'open2' ? '' : ' &middot; Team ' + TEAM[S.teamOf(s)]) + '</div>' +
+      h += '<button class="seatbtn t' + TEAM[S.teamOf(s)] + (mine ? ' mine' : '') + (o ? '' : ' empty') + '" style="grid-area:p' + ((s - (v.you.seat >= 0 ? v.you.seat : 0) + 4) % 4) + '" data-sit="' + s + '"' + (o && !mine ? ' disabled' : '') + '>' +
+        (mine ? '<span class="you">YOU</span>' : (v.mode !== 'open2' && v.you.seat >= 0 && s === (v.you.seat + 2) % 4 ? '<span class="you partner">PARTNER</span>' : '')) + avatar(v, s) + '<div class="team">Seat ' + s + (v.mode === 'open2' ? '' : ' &middot; Team ' + TEAM[S.teamOf(s)]) + '</div>' +
         '<span class="nm">' + (o ? esc(o.name) + (o.online ? '' : ' (offline)') : 'Tap to sit') + '</span></button>';
     }
     if (v.mode !== 'open2') h += '<div class="ringfelt" style="grid-area:felt"><span>Table</span><small>Team A: seats 0 &amp; 2<br>Team B: seats 1 &amp; 3</small></div>';
