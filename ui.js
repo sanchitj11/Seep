@@ -663,7 +663,7 @@
       // two players: the opponent sits across the table, you sit at the near edge
       h += '<div class="opps two open">' + seatHtml(v, (base + 1) % 2, base, 'top') + '</div>';
       if (r.stacks) h += '<div class="oppstacks">' + stacksHtml(v, (base + 1) % 2, false, false) + '</div>';
-      h += tableHtml(v, myTurn) + (me >= 0 ? '<div class="meRow">' + mePillHtml(v) + '</div>' : '');
+      h += tableHtml(v, myTurn);
     } else {
       // four players: everybody sits around the table, your partner straight across
       h += '<div class="ring4">' + seatHtml(v, (base + 2) % 4, base, 'top') + seatHtml(v, (base + 3) % 4, base, 'left compact') +
